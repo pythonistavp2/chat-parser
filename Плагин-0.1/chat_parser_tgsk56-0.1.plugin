@@ -1,0 +1,1727 @@
+# Парсер чатов — плагин для exteraGram
+# Автор: @tgsk56
+#
+# Что делает:
+#   Открывает меню «Парсер чатов» (в открытом чате, в списке чатов и в боковом меню),
+#   один раз собирает всех участников выбранного чата/группы/канала:
+#   имя (ник), @юзернейм и ID. Результат — файл
+#   «<Название чата>_<ID чата>.txt|csv|json» — либо в Избранное, либо по пути
+#   из настроек, либо туда и туда (настройка в плагине, по умолчанию — Избранное).
+#   Во время парсинга в Избранном лежит статус-сообщение, которое обновляется
+#   по ходу дела; в конце в нём же: «✅ Всё скачалось!», количество участников
+#   и путь к файлу.
+
+import csv
+import inspect
+import io
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import traceback
+from typing import Any, List, Optional
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType
+from android_utils import log, run_on_ui_thread
+class _EmptyModule:
+    """Заглушка модуля SDK, которого нет в старой версии приложения."""
+    def __getattr__(self, _name):
+        return None
+
+
+try:
+    import client_utils as _client_utils
+except Exception:
+    _client_utils = _EmptyModule()
+
+try:
+    import file_utils as _file_utils
+except Exception:
+    _file_utils = _EmptyModule()
+
+try:
+    from ui.alert import AlertDialogBuilder
+except Exception:
+    AlertDialogBuilder = None
+try:
+    from ui.bulletin import BulletinHelper
+except Exception:
+    BulletinHelper = None
+try:
+    from ui.settings import Header, Input, Selector, Switch, Text
+except Exception:
+    Header = Input = Selector = Switch = Text = None
+
+try:
+    from org.telegram.messenger import ChatObject, DialogObject, UserObject
+except Exception:
+    ChatObject = None
+    DialogObject = None
+    UserObject = None
+
+try:
+    from org.telegram.tgnet import TLRPC
+except Exception:
+    TLRPC = None
+
+__id__ = "chat_parser_tgsk56"
+__name__ = "Парсер чатов"
+__description__ = (
+    "Один раз собирает ник, @юзернейм и ID всех участников чата. "
+    "Файл «Название чата_ID» сохраняется в Избранное или по указанному пути. "
+    "Во время парсинга статус пишется в Избранное."
+)
+__author__ = "@tgsk56"
+__version__ = "1.0.3"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+
+_PAGE_SIZE = 200
+_MAX_PAGES = 2000
+_STATUS_THROTTLE_SEC = 3.0
+_PROGRESS_EVERY_USERS = 500
+_PROGRESS_EVERY_SEC = 5.0
+_DEFAULT_OUT_DIR = "/storage/emulated/0/Download/ExteraGramParser"
+_FILENAME_BAD_RE = re.compile(r'[\\/:*?"<>|]+')
+_FLOOD_RE = re.compile(r"FLOOD_WAIT_(\d+)")
+
+
+# ---------------------------------------------------------------------------
+# Совместимость со старым и новым SDK.
+# В старых версиях client_utils нет get_selected_account() и аргумента
+# account= у send_request/send_document/... Поэтому ничего из нового API
+# не импортируем напрямую, а ходим через getattr + фолбэки на старое
+# Java API (UserConfig.selectedAccount, AccountInstance.getInstance(...)).
+# ---------------------------------------------------------------------------
+
+def _cu(name, default=None):
+    return getattr(_client_utils, name, default)
+
+
+def _accepts(fn, param_name) -> bool:
+    try:
+        return param_name in inspect.signature(fn).parameters
+    except Exception:
+        return False
+
+
+GLOBAL_QUEUE = _cu("GLOBAL_QUEUE", "globalQueue")
+
+
+def _selected_account() -> int:
+    fn = _cu("get_selected_account")
+    if callable(fn):
+        try:
+            return int(fn())
+        except Exception:
+            pass
+    try:
+        from org.telegram.messenger import UserConfig as _UserConfig
+        return int(_UserConfig.selectedAccount)
+    except Exception:
+        return 0
+
+
+def _account_instance(account=None):
+    try:
+        from org.telegram.messenger import AccountInstance as _AI
+        acc = _selected_account() if account is None else int(account)
+        return _AI.getInstance(acc)
+    except Exception:
+        return None
+
+
+def get_last_fragment():
+    fn = _cu("get_last_fragment")
+    if callable(fn):
+        try:
+            return fn()
+        except Exception:
+            return None
+    return None
+
+
+def get_messages_controller(account=None):
+    fn = _cu("get_messages_controller")
+    if callable(fn):
+        if account is not None and _accepts(fn, "account"):
+            try:
+                return fn(account)
+            except TypeError:
+                pass
+        try:
+            return fn()
+        except TypeError:
+            pass
+    inst = _account_instance(account)
+    if inst is not None:
+        return inst.getMessagesController()
+    return None
+
+
+def get_user_config(account=None):
+    fn = _cu("get_user_config")
+    if callable(fn):
+        if account is not None and _accepts(fn, "account"):
+            try:
+                return fn(account)
+            except TypeError:
+                pass
+        try:
+            return fn()
+        except TypeError:
+            pass
+    inst = _account_instance(account)
+    if inst is not None:
+        return inst.getUserConfig()
+    try:
+        from org.telegram.messenger import UserConfig as _UserConfig
+        return _UserConfig.getInstance(_selected_account())
+    except Exception:
+        return None
+
+
+def send_request(req, cb, account=None):
+    fn = _cu("send_request")
+    if not callable(fn):
+        raise RuntimeError("client_utils.send_request недоступен в этой версии SDK")
+    if account is not None and _accepts(fn, "account"):
+        return fn(req, cb, account=account)
+    return fn(req, cb)
+
+
+def send_text(peer, text, account=None):
+    fn = _cu("send_text")
+    if callable(fn):
+        if account is not None and _accepts(fn, "account"):
+            return fn(peer, text, account=account)
+        return fn(peer, text)
+    # Фолбэк, если в старом SDK нет send_text: сырой TL-запрос.
+    if TLRPC is None:
+        raise RuntimeError("client_utils.send_text недоступен в этой версии SDK")
+    req = TLRPC.TL_messages_sendMessage()
+    user_config = get_user_config(account)
+    self_id = 0
+    try:
+        current = user_config.getCurrentUser() if user_config is not None else None
+        self_id = int(current.id) if current is not None else 0
+    except Exception:
+        self_id = 0
+    if _num(peer) == self_id and self_id:
+        req.peer = TLRPC.TL_inputPeerSelf()
+    else:
+        mc = get_messages_controller(account)
+        req.peer = mc.getInputPeer(int(peer))
+    req.message = text[:4000]
+    req.random_id = int(time.time() * 1000) * 1000 + 7
+    try:
+        req.no_webpage = True
+    except Exception:
+        pass
+    return send_request(req, lambda _r, _e: None, account=account)
+
+
+def _send_document_via_helper(peer, file_path, caption, account):
+    """Фолбэк отправки документа через Java SendMessagesHelper (как сам SDK)."""
+    from org.telegram.messenger import SendMessagesHelper as _SMH
+
+    inst = _account_instance(account)
+    if inst is None:
+        raise RuntimeError("нет инстанса аккаунта для отправки файла")
+    helper = inst.getSendMessagesHelper()
+
+    doc = TLRPC.TL_document()
+    doc.id = 0
+    doc.access_hash = 0
+    doc.date = int(time.time())
+    _set(doc, "dc_id", 0)
+    ext = os.path.splitext(file_path)[1].lower()
+    doc.mime_type = {
+        ".txt": "text/plain",
+        ".csv": "text/csv",
+        ".json": "application/json",
+    }.get(ext, "application/octet-stream")
+    try:
+        doc.size = os.path.getsize(file_path)
+    except Exception:
+        doc.size = 0
+    try:
+        from java import jarray, jbyte
+        doc.file_reference = jarray(jbyte)(0)
+    except Exception:
+        pass
+    attr = TLRPC.TL_documentAttributeFilename()
+    attr.file_name = os.path.basename(file_path)
+    try:
+        from java.util import ArrayList as _ArrayList
+        doc.attributes = _ArrayList()
+        _set(doc, "thumbs", _ArrayList())
+    except Exception:
+        pass
+    try:
+        doc.attributes.add(attr)
+    except Exception:
+        doc.attributes.append(attr)
+
+    params = _SMH.SendMessageParams()
+    params.peer = int(peer)
+    params.document = doc
+    params.path = file_path
+    params.caption = caption
+    run_on_ui_thread(lambda: helper.sendMessage(params))
+    return None
+
+
+def send_document(peer, file_path, caption="", account=None):
+    fn = _cu("send_document")
+    if not callable(fn):
+        return _send_document_via_helper(peer, file_path, caption, account)
+    if account is not None and _accepts(fn, "account"):
+        return fn(peer, file_path, caption=caption, account=account)
+    return fn(peer, file_path, caption=caption)
+
+
+def run_on_queue(fn, queue_name=None, delay=0):
+    impl = _cu("run_on_queue")
+    if callable(impl):
+        try:
+            return impl(fn, queue_name, delay)
+        except TypeError:
+            pass
+    if delay:
+        timer = threading.Timer(float(delay) / 1000.0, fn)
+        timer.daemon = True
+        timer.start()
+    else:
+        thread = threading.Thread(target=fn)
+        thread.daemon = True
+        thread.start()
+    return None
+
+
+def _cache_dir() -> str:
+    fn = getattr(_file_utils, "get_cache_dir", None)
+    if callable(fn):
+        try:
+            return fn()
+        except Exception:
+            pass
+    try:
+        from org.telegram.messenger import FileLoader as _FileLoader
+        return _FileLoader.getDirectory(_FileLoader.MEDIA_DIR_CACHE).getAbsolutePath()
+    except Exception:
+        pass
+    try:
+        fragment = get_last_fragment()
+        activity = fragment.getParentActivity()
+        return activity.getCacheDir().getAbsolutePath()
+    except Exception:
+        pass
+    plugins_dir_fn = getattr(_file_utils, "get_plugins_dir", None)
+    if callable(plugins_dir_fn):
+        return os.path.join(plugins_dir_fn(), "cache")
+    return "/tmp"
+
+
+def _s(value) -> str:
+    if value is None:
+        return ""
+    try:
+        return str(value)
+    except Exception:
+        return ""
+
+
+def _num(value, default=0) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def _pretty(n) -> str:
+    return f"{_num(n):,}".replace(",", " ")
+
+
+def _to_py_list(value) -> list:
+    if value is None:
+        return []
+    try:
+        return list(value)
+    except Exception:
+        pass
+    out = []
+    size_fn = getattr(value, "size", None)
+    get_fn = getattr(value, "get", None)
+    if callable(size_fn) and callable(get_fn):
+        try:
+            for i in range(int(size_fn())):
+                out.append(get_fn(i))
+        except Exception:
+            pass
+    return out
+
+
+def _set(obj, name, value) -> bool:
+    try:
+        setattr(obj, name, value)
+        return True
+    except Exception:
+        return False
+
+
+def _err_text(error) -> str:
+    if error is None:
+        return ""
+    return _s(getattr(error, "text", None) or error)
+
+
+def _flood_seconds(error) -> int:
+    m = _FLOOD_RE.search(_err_text(error))
+    return int(m.group(1)) if m else 0
+
+
+def _sanitize_title(title: str) -> str:
+    cleaned = _FILENAME_BAD_RE.sub("_", _s(title))
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+    cleaned = cleaned.strip(". ")
+    return cleaned[:80] if cleaned else "chat"
+
+
+def _user_name(user) -> str:
+    if user is None:
+        return ""
+    if UserObject is not None:
+        try:
+            name = UserObject.getUserName(user)
+            if name:
+                return _s(name)
+        except Exception:
+            pass
+    parts = []
+    for attr in ("first_name", "last_name"):
+        part = _s(getattr(user, attr, None)).strip()
+        if part:
+            parts.append(part)
+    return " ".join(parts)
+
+
+class ChatParserPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self._parse = None  # dict состояния текущего парсинга, либо None
+
+    # ------------------------------------------------------------- жизненный цикл
+
+    def on_plugin_load(self):
+        # Типы меню резолвим по именам: в старых SDK нет, например, MAIN_MENU.
+        for type_name, item_id in (
+            ("CHAT_ACTION_MENU", "chat_parser_tgsk56_chat"),
+            ("MAIN_MENU", "chat_parser_tgsk56_main"),
+            ("DRAWER_MENU", "chat_parser_tgsk56_drawer"),
+        ):
+            menu_type = getattr(MenuItemType, type_name, None)
+            if menu_type is None:
+                continue
+            try:
+                self.add_menu_item(
+                    MenuItemData(
+                        menu_type=menu_type,
+                        text="Парсер чатов",
+                        icon="msg_download",
+                        item_id=item_id,
+                        priority=10,
+                        on_click=self._on_menu_click,
+                    )
+                )
+            except Exception as e:
+                self.log(f"menu item {item_id} failed: {e}")
+        self.log("Парсер чатов загружен")
+
+    def on_plugin_unload(self):
+        if self._parse is not None:
+            self._parse["cancelled"] = True
+            self._parse = None
+        self.log("Парсер чатов выгружен")
+
+    # ------------------------------------------------------------- настройки
+
+    def create_settings(self) -> List[Any]:
+        return [
+            Header(text="Куда сохранять файл"),
+            Selector(
+                key="destination",
+                text="Сохранять в",
+                default=0,
+                items=["В Избранное", "По указанному пути", "И туда, и туда"],
+                subtext="По умолчанию файл падает в Избранное",
+            ),
+            Input(
+                key="custom_path",
+                text="Путь для файла",
+                default="",
+                subtext="Папка или полный путь к файлу. Пусто = " + _DEFAULT_OUT_DIR,
+            ),
+            Header(text="Формат файла"),
+            Selector(
+                key="file_format",
+                text="Формат",
+                default=0,
+                items=["TXT — ник | @юзер | ID", "CSV", "JSON"],
+            ),
+            Header(text="Что собирать"),
+            Switch(
+                key="include_bots",
+                text="Включать ботов",
+                default=True,
+                subtext="Боты тоже участники — по умолчанию берём всех",
+            ),
+            Switch(
+                key="include_deleted",
+                text="Включать удалённые аккаунты",
+                default=True,
+            ),
+            Switch(
+                key="include_self",
+                text="Включать себя",
+                default=True,
+            ),
+            Switch(
+                key="only_with_username",
+                text="Только с юзернеймом",
+                default=False,
+                subtext="В файл попадут только те, у кого есть @username",
+            ),
+            Header(text="Статус в Избранном"),
+            Switch(
+                key="show_progress",
+                text="Писать статус в Избранное",
+                default=True,
+                subtext="Сообщение в Избранном обновляется во время парсинга",
+            ),
+            Text(
+                text="Остановить текущий парсинг",
+                subtext="Сработает, только если парсинг сейчас идёт",
+                icon="msg_block",
+                red=True,
+                on_click=self._on_stop_click,
+            ),
+            Text(
+                text="Где искать плагин",
+                subtext=(
+                    "Открой нужный чат → меню ⋮ → «Парсер чатов». "
+                    "Или в списке чатов: меню ⋮ / боковое меню → «Парсер чатов» → выбрать чат."
+                ),
+                icon="msg_info",
+            ),
+        ]
+
+    def _setting_bool(self, key: str, default: bool) -> bool:
+        try:
+            value = self.get_setting(key, default)
+        except Exception:
+            return default
+        if isinstance(value, bool):
+            return value
+        if value is None:
+            return default
+        return bool(value)
+
+    def _setting_index(self, key: str, default: int, count: int) -> int:
+        try:
+            idx = int(self.get_setting(key, default))
+        except Exception:
+            idx = default
+        if idx < 0:
+            return 0
+        if idx >= count:
+            return count - 1
+        return idx
+
+    def _dest_mode(self) -> int:
+        return self._setting_index("destination", 0, 3)
+
+    def _format(self):
+        idx = self._setting_index("file_format", 0, 3)
+        return (("txt", "text/plain"), ("csv", "text/csv"), ("json", "application/json"))[idx]
+
+    def _dest_text(self) -> str:
+        mode = self._dest_mode()
+        if mode == 0:
+            return "Избранное"
+        if mode == 1:
+            return "По пути: " + self._resolve_dest_file("").rstrip("/")
+        return "Избранное + по пути: " + (self._resolve_dest_file("").rstrip("/"))
+
+    def _resolve_dest_file(self, filename: str) -> str:
+        raw = ""
+        try:
+            raw = _s(self.get_setting("custom_path", "")).strip()
+        except Exception:
+            raw = ""
+        ext, _mime = self._format()
+        if raw and raw.lower().endswith((".txt", ".csv", ".json")):
+            if filename:
+                base, _old_ext = os.path.splitext(raw)
+                return base + "." + ext
+            return raw
+        directory = raw if raw else _DEFAULT_OUT_DIR
+        return os.path.join(directory, filename) if filename else directory
+
+    # ------------------------------------------------------------- контекст меню
+
+    def _ctx(self, context, key):
+        if context is None:
+            return None
+        if isinstance(context, dict):
+            return context.get(key)
+        get_fn = getattr(context, "get", None)
+        if callable(get_fn):
+            try:
+                return get_fn(key)
+            except Exception:
+                pass
+        return getattr(context, key, None)
+
+    def _dialog_id_from_ctx(self, context) -> Optional[int]:
+        for key in ("dialog_id", "chatId", "chat_id"):
+            value = self._ctx(context, key)
+            if value is not None:
+                try:
+                    return int(value)
+                except Exception:
+                    pass
+        # chat / user объекты из контекста
+        chat = self._ctx(context, "chat")
+        if chat is not None:
+            chat_id = _num(getattr(chat, "id", None), 0)
+            if chat_id:
+                if self._is_channel_obj(chat):
+                    return -(10 ** 12 + chat_id)
+                return -chat_id
+        user_id = self._ctx(context, "userId")
+        if user_id is not None:
+            try:
+                return int(user_id)
+            except Exception:
+                pass
+        user = self._ctx(context, "user")
+        if user is not None:
+            uid = _num(getattr(user, "id", None), 0)
+            if uid:
+                return uid
+        peer = self._ctx(context, "peer")
+        uid = self._peer_user_id(peer)
+        if uid:
+            return uid
+        if peer is not None:
+            channel_id = _num(getattr(peer, "channel_id", None), 0)
+            if channel_id:
+                return -(10 ** 12 + channel_id)
+            chat_id = _num(getattr(peer, "chat_id", None), 0)
+            if chat_id:
+                return -chat_id
+        fragment = self._ctx(context, "fragment")
+        if fragment is not None and hasattr(fragment, "getDialogId"):
+            try:
+                value = int(fragment.getDialogId())
+                if value:
+                    return value
+            except Exception:
+                pass
+        message = self._ctx(context, "message")
+        if message is not None and hasattr(message, "getDialogId"):
+            try:
+                value = int(message.getDialogId())
+                if value:
+                    return value
+            except Exception:
+                pass
+        return None
+
+    def _fallback_dialog_id(self) -> Optional[int]:
+        try:
+            fragment = get_last_fragment()
+            if fragment is not None and hasattr(fragment, "getDialogId"):
+                value = int(fragment.getDialogId())
+                if value:
+                    return value
+        except Exception:
+            pass
+        return None
+
+    def _activity(self, context):
+        activity = self._ctx(context, "context")
+        if activity is not None:
+            return activity
+        fragment = self._ctx(context, "fragment")
+        try:
+            if fragment is None:
+                fragment = get_last_fragment()
+            if fragment is not None:
+                activity = fragment.getParentActivity()
+                if activity is not None:
+                    return activity
+        except Exception:
+            pass
+        return None
+
+    # ------------------------------------------------------------- вход: меню
+
+    def _on_menu_click(self, context):
+        try:
+            account = self._ctx(context, "account")
+            account = _num(account, -1)
+            if account < 0:
+                account = _selected_account()
+
+            if self._parse is not None:
+                self._ask_cancel(context, account)
+                return
+
+            dialog_id = self._dialog_id_from_ctx(context)
+            if dialog_id is None:
+                dialog_id = self._fallback_dialog_id()
+
+            if dialog_id is not None:
+                self._ask_confirm(dialog_id, account, context)
+            else:
+                self._show_chat_picker(account, context)
+        except Exception as e:
+            self.log(f"menu click failed: {e}\n{traceback.format_exc()}")
+            self._bulletin_error("Парсер чатов: ошибка, смотри лог плагина")
+
+    def _bulletin_error(self, text):
+        try:
+            BulletinHelper.show_error(text)
+        except Exception:
+            pass
+
+    def _show_on_ui(self, activity, build_fn):
+        if activity is None:
+            self._bulletin_error("Парсер чатов: не удалось открыть окно")
+            return
+
+        def _do():
+            try:
+                build_fn(activity)
+            except Exception as e:
+                self.log(f"dialog failed: {e}\n{traceback.format_exc()}")
+                self._bulletin_error("Парсер чатов: не удалось открыть окно")
+
+        run_on_ui_thread(_do)
+
+    def _ask_cancel(self, context, account):
+        st = self._parse
+        title = _s(st.get("title")) if st else ""
+        count = len(st.get("users", {})) if st else 0
+
+        def build(activity):
+            builder = AlertDialogBuilder(activity)
+            builder.set_title("Парсер чатов уже работает")
+            builder.set_message(
+                f"Идёт парсинг чата «{title}», уже собрано: {_pretty(count)}.\n\n"
+                "Остановить этот парсинг?"
+            )
+
+            def on_positive(bld, _which):
+                bld.dismiss()
+                self._cancel_parse()
+
+            def on_negative(bld, _which):
+                bld.dismiss()
+
+            builder.set_positive_button("Остановить", on_positive)
+            builder.set_negative_button("Продолжить", on_negative)
+            builder.set_cancelable(True)
+            builder.show()
+
+        self._show_on_ui(self._activity(context), build)
+
+    def _ask_confirm(self, dialog_id: int, account: int, context):
+        title, expected, is_user = self._resolve_title(dialog_id, account)
+        ext, _mime = self._format()
+        filename = f"{_sanitize_title(title)}_{dialog_id}.{ext}"
+        expected_line = ""
+        if expected:
+            expected_line = f"\nУчастников в чате примерно: {_pretty(expected)}"
+        message = (
+            f"Чат: {title}\nID: {dialog_id}{expected_line}\n\n"
+            f"Файл: {filename}\nКуда: {self._dest_text()}\n\n"
+            "Парсинг делается один раз. Статус и результат придут в Избранное."
+        )
+
+        def build(activity):
+            builder = AlertDialogBuilder(activity)
+            builder.set_title("Парсер чатов")
+            builder.set_message(message)
+
+            def on_positive(bld, _which):
+                bld.dismiss()
+                self._start_parse(dialog_id, account)
+
+            def on_negative(bld, _which):
+                bld.dismiss()
+
+            builder.set_positive_button("Парсить", on_positive)
+            builder.set_negative_button("Отмена", on_negative)
+            builder.set_cancelable(True)
+            builder.show()
+
+        self._show_on_ui(self._activity(context), build)
+
+    def _show_chat_picker(self, account: int, context):
+        mc = get_messages_controller(account)
+        dialogs = []
+        try:
+            dialogs = _to_py_list(mc.getDialogs(0))
+        except Exception:
+            try:
+                dialogs = _to_py_list(mc.getAllDialogs())
+            except Exception as e:
+                self.log(f"getDialogs failed: {e}\n{traceback.format_exc()}")
+                dialogs = []
+
+        entries = []  # (dialog_id, label)
+        deferred_users = []
+        for dialog in dialogs:
+            dialog_id = self._dialog_id_of(dialog, account)
+            if not dialog_id:
+                continue
+            title, expected, is_user = self._resolve_title(dialog_id, account, mc=mc)
+            if expected:
+                label = f"{title}  •  {_pretty(expected)} уч."
+            else:
+                label = title
+            item = (dialog_id, label)
+            if is_user:
+                deferred_users.append(item)
+            else:
+                entries.append(item)
+            if len(entries) >= 60:
+                break
+        if len(entries) < 60:
+            entries.extend(deferred_users[: 60 - len(entries)])
+        entries = entries[:60]
+
+        if not entries:
+            self._bulletin_error("Парсер чатов: список чатов пуст")
+            return
+
+        items = [label for _dialog_id, label in entries]
+
+        def build(activity):
+            builder = AlertDialogBuilder(activity)
+            builder.set_title("Выбери чат для парсинга")
+
+            def on_item(bld, which):
+                dialog_id = entries[int(which)][0]
+                bld.dismiss()
+                self._ask_confirm(dialog_id, account, context)
+
+            builder.set_items(items, on_item)
+            builder.set_negative_button("Отмена", lambda bld, _w: bld.dismiss())
+            builder.set_cancelable(True)
+            builder.show()
+
+        self._show_on_ui(self._activity(context), build)
+
+    def _dialog_id_of(self, dialog, account: int) -> Optional[int]:
+        value = _num(getattr(dialog, "id", None), 0)
+        if value:
+            return value
+        peer = getattr(dialog, "peer", None)
+        uid = self._peer_user_id(peer)
+        if uid:
+            return uid
+        if peer is not None:
+            channel_id = _num(getattr(peer, "channel_id", None), 0)
+            if channel_id:
+                return -(10 ** 12 + channel_id)
+            chat_id = _num(getattr(peer, "chat_id", None), 0)
+            if chat_id:
+                return -chat_id
+        return None
+
+    # ------------------------------------------------------------- резолв чата
+
+    def _is_user_dialog(self, dialog_id: int) -> bool:
+        if DialogObject is not None:
+            try:
+                return bool(DialogObject.isUserDialog(dialog_id))
+            except Exception:
+                pass
+        return dialog_id > 0
+
+    def _is_channel_obj(self, chat) -> bool:
+        if chat is None:
+            return False
+        if ChatObject is not None:
+            try:
+                return bool(ChatObject.isChannel(chat))
+            except Exception:
+                pass
+        return bool(getattr(chat, "broadcast", False) or getattr(chat, "megagroup", False))
+
+    def _resolve_title(self, dialog_id: int, account: int, mc=None):
+        try:
+            if mc is None:
+                mc = get_messages_controller(account)
+        except Exception:
+            mc = None
+        title = _s(dialog_id)
+        expected = 0
+        is_user = self._is_user_dialog(dialog_id)
+        if mc is None:
+            return title, expected, is_user
+        try:
+            if is_user:
+                user = mc.getUser(dialog_id)
+                if user is not None:
+                    title = _user_name(user) or title
+            else:
+                raw = -dialog_id
+                chat_id = raw - 10 ** 12 if raw > 10 ** 12 else raw
+                chat = mc.getChat(chat_id)
+                if chat is not None:
+                    expected = _num(getattr(chat, "participants_count", None), 0)
+                    chat_title = ""
+                    if ChatObject is not None:
+                        try:
+                            chat_title = _s(ChatObject.getTitle(chat))
+                        except Exception:
+                            chat_title = ""
+                    title = chat_title or _s(getattr(chat, "title", None)) or title
+        except Exception:
+            pass
+        return title, expected, is_user
+
+    def _self_id(self, account: int) -> int:
+        try:
+            user_config = get_user_config(account)
+            current = user_config.getCurrentUser()
+            if current is not None:
+                uid = _num(getattr(current, "id", None), 0)
+                if uid:
+                    return uid
+            uid = _num(user_config.getClientUserId(), 0)
+            if uid:
+                return uid
+        except Exception:
+            pass
+        return 0
+
+    def _input_channel(self, st):
+        account = st["account"]
+        chat_id = st["chat_id"]
+        # Ручной TL_inputChannel — детерминированно, без перегрузок Java.
+        chat = st.get("chat_obj")
+        access_hash = _num(getattr(chat, "access_hash", None), 0) if chat is not None else 0
+        if access_hash:
+            try:
+                inp = TLRPC.TL_inputChannel()
+                inp.channel_id = chat_id
+                inp.access_hash = access_hash
+                return inp
+            except Exception:
+                pass
+        try:
+            mc = get_messages_controller(account)
+            inp = mc.getInputChannel(chat_id)
+            if inp is not None:
+                return inp
+        except Exception:
+            pass
+        if chat is not None:
+            try:
+                inp = TLRPC.TL_inputChannel()
+                inp.channel_id = chat_id
+                inp.access_hash = access_hash
+                return inp
+            except Exception:
+                pass
+        return None
+
+    # ------------------------------------------------------------- старт / стоп
+
+    def _on_stop_click(self, _view=None):
+        if self._parse is None:
+            try:
+                BulletinHelper.show_info("Парсинг сейчас не идёт")
+            except Exception:
+                pass
+            return
+        self._cancel_parse()
+
+    def _cancel_parse(self):
+        st = self._parse
+        if st is None:
+            return
+        st["cancelled"] = True
+        collected = len(st.get("users", {}))
+        text = (
+            "⏹ Парсер чатов — парсинг остановлен\n\n"
+            f"Чат: {st.get('title')}\n"
+            f"Успело собраться: {_pretty(collected)}\n"
+            "Файл не создавался."
+        )
+        self._publish_status(st, text, force=True)
+        if self._parse is st:
+            self._parse = None
+        try:
+            BulletinHelper.show_info("Парсинг остановлен")
+        except Exception:
+            pass
+
+    def _start_parse(self, dialog_id: int, account: int):
+        if TLRPC is None:
+            self._bulletin_error("Парсер чатов: TLRPC недоступен в этой версии приложения")
+            return
+        if self._parse is not None:
+            self._bulletin_error("Парсер чатов: парсинг уже идёт, статус смотри в Избранном")
+            return
+
+        try:
+            mc = get_messages_controller(account)
+        except Exception as e:
+            self.log(f"get_messages_controller failed: {e}\n{traceback.format_exc()}")
+            self._bulletin_error("Парсер чатов: нет доступа к контроллеру сообщений")
+            return
+
+        title, expected, is_user = self._resolve_title(dialog_id, account, mc=mc)
+        chat_id = None
+        chat_obj = None
+        is_channel = False
+        if not is_user:
+            raw = -dialog_id
+            chat_id = raw - 10 ** 12 if raw > 10 ** 12 else raw
+            try:
+                chat_obj = mc.getChat(chat_id)
+            except Exception:
+                chat_obj = None
+            is_channel = self._is_channel_obj(chat_obj) or raw > 10 ** 12
+
+        ext, _mime = self._format()
+        filename = f"{_sanitize_title(title)}_{dialog_id}.{ext}"
+
+        st = {
+            "cancelled": False,
+            "done": False,
+            "account": account,
+            "dialog_id": dialog_id,
+            "chat_id": chat_id,
+            "chat_obj": chat_obj,
+            "title": title,
+            "expected": expected,
+            "is_user": is_user,
+            "is_channel": is_channel,
+            "self_id": self._self_id(account),
+            "users": {},
+            "warnings": [],
+            "phase": "start",
+            "offset": 0,
+            "pages": 0,
+            "search_tried": False,
+            "filename": filename,
+            "status_id": None,
+            "status_sending": False,
+            "status_fallback": False,
+            "status_pending": None,
+            "status_force": False,
+            "last_status_at": 0.0,
+            "last_status_text": "",
+            "last_reported_users": 0,
+            "last_reported_at": 0.0,
+            "random_counter": 0,
+            "started_at": time.time(),
+        }
+        self._parse = st
+
+        try:
+            BulletinHelper.show_info("Парсинг начался, статус — в Избранном")
+        except Exception:
+            pass
+
+        self._publish_status(st, self._progress_text(st, started=True), force=True)
+        self._begin_fetch(st)
+
+    # ------------------------------------------------------------- статус в Избранном
+
+    def _next_random_id(self, st) -> int:
+        st["random_counter"] = _num(st.get("random_counter"), 0) + 1
+        return int(time.time() * 1000) * 1000 + st["random_counter"]
+
+    def _publish_status(self, st, text: str, force: bool = False):
+        if not text:
+            return
+        if not self._setting_bool("show_progress", True):
+            return
+        st["status_pending"] = text
+        st["status_force"] = bool(force or st.get("status_force"))
+        now = time.time()
+        if text == st.get("last_status_text") and not st.get("status_force"):
+            return
+
+        if st.get("status_fallback"):
+            if st["status_force"] or now - st.get("last_status_at", 0.0) >= _STATUS_THROTTLE_SEC:
+                st["last_status_at"] = now
+                st["last_status_text"] = text
+                st["status_pending"] = None
+                st["status_force"] = False
+                try:
+                    send_text(st["self_id"], text, account=st["account"])
+                except Exception as e:
+                    self.log(f"status send_text failed: {e}")
+            return
+
+        if st.get("status_id"):
+            if st["status_force"] or now - st.get("last_status_at", 0.0) >= _STATUS_THROTTLE_SEC:
+                self._edit_status(st, text)
+            return
+
+        if not st.get("status_sending"):
+            self._send_status_raw(st, text)
+
+    def _flush_pending_status(self, st):
+        pending = st.get("status_pending")
+        if pending is None:
+            return
+        force = bool(st.get("status_force"))
+        if pending == st.get("last_status_text") and not force:
+            st["status_pending"] = None
+            st["status_force"] = False
+            return
+        self._publish_status(st, pending, force=force)
+
+    def _send_status_raw(self, st, text: str):
+        st["status_sending"] = True
+        st["status_pending"] = text
+        st["status_force"] = False
+        st["last_status_at"] = time.time()
+        st["last_status_text"] = text
+        random_id = self._next_random_id(st)
+        try:
+            req = TLRPC.TL_messages_sendMessage()
+            req.peer = TLRPC.TL_inputPeerSelf()
+            req.message = text[:4000]
+            req.random_id = random_id
+            _set(req, "no_webpage", True)
+            _set(req, "silent", True)
+        except Exception as e:
+            self.log(f"status raw build failed: {e}")
+            st["status_sending"] = False
+            st["status_fallback"] = True
+            self._flush_pending_status(st)
+            return
+
+        def _cb(response, error, _st=st, _rid=random_id, _text=text):
+            self._on_status_sent(_st, _rid, response, error)
+
+        try:
+            send_request(req, _cb, account=st["account"])
+        except Exception as e:
+            self.log(f"status raw send failed: {e}")
+            st["status_sending"] = False
+            st["status_fallback"] = True
+            self._flush_pending_status(st)
+
+    def _on_status_sent(self, st, random_id, response, error):
+        st["status_sending"] = False
+        if error is not None:
+            self.log(f"status raw send error: {_err_text(error)}")
+            st["status_fallback"] = True
+            # pending ещё не отправлен как fallback-текст, если это не тот же текст
+            if st.get("status_pending") and st["status_pending"] != st.get("last_status_text"):
+                self._flush_pending_status(st)
+            elif st.get("status_pending"):
+                # первый статус ещё не доставлен — отправляем fallback-ом
+                text = st["status_pending"]
+                st["last_status_at"] = 0.0
+                st["last_status_text"] = ""
+                st["status_force"] = True
+                self._publish_status(st, text, force=True)
+            return
+
+        found_id = 0
+        for update in _to_py_list(getattr(response, "updates", None)):
+            if _num(getattr(update, "random_id", None), 0) == random_id:
+                found_id = _num(getattr(update, "id", None), 0)
+                break
+        if not found_id:
+            for update in _to_py_list(getattr(response, "updates", None)):
+                if hasattr(update, "random_id") and hasattr(update, "id"):
+                    found_id = _num(getattr(update, "id", None), 0)
+                    if found_id:
+                        break
+        if found_id:
+            st["status_id"] = found_id
+            if st.get("status_pending") and st["status_pending"] != st.get("last_status_text"):
+                st["last_status_at"] = 0.0
+                self._flush_pending_status(st)
+        else:
+            st["status_fallback"] = True
+            text = st.get("status_pending") or st.get("last_status_text") or ""
+            st["last_status_at"] = 0.0
+            st["last_status_text"] = ""
+            if text:
+                self._publish_status(st, text, force=True)
+
+    def _edit_status(self, st, text: str):
+        st["last_status_at"] = time.time()
+        st["last_status_text"] = text
+        st["status_pending"] = None
+        st["status_force"] = False
+        try:
+            req = TLRPC.TL_messages_editMessage()
+            req.peer = TLRPC.TL_inputPeerSelf()
+            req.id = int(st["status_id"])
+            req.message = text[:4000]
+            _set(req, "no_webpage", True)
+        except Exception as e:
+            self.log(f"status edit build failed: {e}")
+            return
+
+        def _cb(response, error, _st=st):
+            if error is not None:
+                err = _err_text(error)
+                if "MESSAGE_NOT_MODIFIED" not in err:
+                    self.log(f"status edit error: {err}")
+
+        try:
+            send_request(req, _cb, account=st["account"])
+        except Exception as e:
+            self.log(f"status edit failed: {e}")
+
+    def _progress_text(self, st, started: bool = False) -> str:
+        collected = len(st.get("users", {}))
+        expected = _num(st.get("expected"), 0)
+        title = st.get("title") or _s(st.get("dialog_id"))
+        if started:
+            head = "🔍 Парсер чатов — парсинг начался"
+        else:
+            head = "🔍 Парсер чатов — идёт парсинг…"
+        lines = [
+            head,
+            "",
+            f"Чат: {title}",
+            f"ID: {st.get('dialog_id')}",
+        ]
+        if expected:
+            percent = int(collected * 100 / expected) if expected else 0
+            lines.append(f"Собрано участников: {_pretty(collected)} / ~{_pretty(expected)} ({percent}%)")
+        else:
+            lines.append(f"Собрано участников: {_pretty(collected)}")
+        lines.append(f"Файл: {st.get('filename')}")
+        lines.append(f"Куда: {self._dest_text()}")
+        return "\n".join(lines)
+
+    def _maybe_progress(self, st):
+        if st.get("cancelled") or st.get("done"):
+            return
+        if not self._setting_bool("show_progress", True):
+            return
+        now = time.time()
+        collected = len(st.get("users", {}))
+        if collected - _num(st.get("last_reported_users"), 0) < _PROGRESS_EVERY_USERS and \
+                now - float(st.get("last_reported_at") or 0.0) < _PROGRESS_EVERY_SEC:
+            return
+        st["last_reported_users"] = collected
+        st["last_reported_at"] = now
+        self._publish_status(st, self._progress_text(st), force=False)
+
+    # ------------------------------------------------------------- сбор участников
+
+    def _peer_user_id(self, peer) -> Optional[int]:
+        if peer is None:
+            return None
+        uid = _num(getattr(peer, "user_id", None), 0)
+        if uid:
+            return uid
+        if self._message_object_cls() is not None:
+            try:
+                value = int(self._message_object_cls().getPeerId(peer))
+                if value > 0:
+                    return value
+            except Exception:
+                pass
+        return None
+
+    _message_object_cached = None
+    _message_object_tried = False
+
+    def _message_object_cls(self):
+        if ChatParserPlugin._message_object_tried:
+            return ChatParserPlugin._message_object_cached
+        ChatParserPlugin._message_object_tried = True
+        try:
+            from org.telegram.messenger import MessageObject as _MO
+            ChatParserPlugin._message_object_cached = _MO
+        except Exception:
+            ChatParserPlugin._message_object_cached = None
+        return ChatParserPlugin._message_object_cached
+
+    def _snapshot(self, user, uid: int) -> dict:
+        return {
+            "id": uid,
+            "name": _user_name(user),
+            "username": _s(getattr(user, "username", None)).lstrip("@"),
+            "bot": bool(getattr(user, "bot", False)),
+            "deleted": bool(getattr(user, "deleted", False)),
+            "self": bool(getattr(user, "self", False)),
+        }
+
+    def _add_user(self, st, user, uid) -> int:
+        uid = _num(uid, 0)
+        if not uid:
+            return 0
+        users = st["users"]
+        if uid in users:
+            if user is not None and not users[uid].get("name"):
+                users[uid] = self._snapshot(user, uid)
+            return 0
+        if user is not None:
+            users[uid] = self._snapshot(user, uid)
+        else:
+            users[uid] = {
+                "id": uid, "name": "", "username": "",
+                "bot": False, "deleted": False, "self": False,
+            }
+        return 1
+
+    def _begin_fetch(self, st):
+        if st.get("cancelled"):
+            return
+        if st["is_user"]:
+            try:
+                mc = get_messages_controller(st["account"])
+                user = mc.getUser(st["dialog_id"])
+            except Exception:
+                user = None
+            self._add_user(st, user, st["dialog_id"])
+            self._finish(st)
+            return
+
+        if st["is_channel"]:
+            st["phase"] = "fullchannel"
+            channel = self._input_channel(st)
+            if channel is None:
+                self._finish(st, error="Не удалось получить InputChannel для этого чата")
+                return
+            try:
+                req = TLRPC.TL_channels_getFullChannel()
+                req.channel = channel
+            except Exception as e:
+                self._finish(st, error=f"Не удалось создать запрос канала: {e}")
+                return
+        else:
+            st["phase"] = "fullchat"
+            try:
+                req = TLRPC.TL_messages_getFullChat()
+                req.chat_id = st["chat_id"]
+            except Exception as e:
+                self._finish(st, error=f"Не удалось создать запрос чата: {e}")
+                return
+
+        def _cb(response, error, _st=st):
+            self._on_full_chat(_st, response, error)
+
+        try:
+            send_request(req, _cb, account=st["account"])
+        except Exception as e:
+            self._finish(st, error=f"Ошибка запроса полного чата: {e}")
+
+    def _on_full_chat(self, st, response, error):
+        if st.get("cancelled"):
+            return
+        if error is not None:
+            st["warnings"].append(_err_text(error))
+            self.log(f"full chat error ({st.get('phase')}): {_err_text(error)}")
+            if st["is_channel"]:
+                self._start_participants(st, "recent")
+            else:
+                self._finish(st)
+            return
+
+        users_by_id = {}
+        for user in _to_py_list(getattr(response, "users", None)):
+            uid = _num(getattr(user, "id", None), 0)
+            if uid:
+                users_by_id[uid] = user
+
+        full_chat = getattr(response, "full_chat", None)
+        participants_obj = getattr(full_chat, "participants", None) if full_chat is not None else None
+        participant_ids = []
+        for participant in _to_py_list(getattr(participants_obj, "participants", None)):
+            uid = _num(getattr(participant, "user_id", None), 0)
+            if not uid:
+                uid = self._peer_user_id(getattr(participant, "peer", None)) or 0
+            if uid:
+                participant_ids.append(uid)
+
+        if st["is_channel"]:
+            # Для каналов/супергрупп полный состав дадут страницы getParticipants.
+            # Из fullchannel берём только тех, кто явно числится в participants.
+            for uid in participant_ids:
+                self._add_user(st, users_by_id.get(uid), uid)
+            self._start_participants(st, "recent")
+        else:
+            for uid in participant_ids:
+                self._add_user(st, users_by_id.get(uid), uid)
+            if not participant_ids:
+                for uid, user in users_by_id.items():
+                    self._add_user(st, user, uid)
+            self._finish(st)
+
+    def _start_participants(self, st, phase: str):
+        st["phase"] = phase
+        st["offset"] = 0
+        if phase == "search":
+            st["search_tried"] = True
+        self._fetch_page(st)
+
+    def _participants_request(self, st):
+        channel = self._input_channel(st)
+        if channel is None:
+            return None
+        req = TLRPC.TL_channels_getParticipants()
+        req.channel = channel
+        if st.get("phase") == "search":
+            channel_filter = TLRPC.TL_channelParticipantsSearch()
+            _set(channel_filter, "q", "")
+        else:
+            channel_filter = TLRPC.TL_channelParticipantsRecent()
+        req.filter = channel_filter
+        req.offset = int(st.get("offset", 0))
+        req.limit = _PAGE_SIZE
+        _set(req, "hash", 0)
+        return req
+
+    def _fetch_page(self, st):
+        if st.get("cancelled") or st.get("done"):
+            return
+        if _num(st.get("pages"), 0) >= _MAX_PAGES:
+            st["warnings"].append("достигнут лимит страниц")
+            self._finish(st)
+            return
+        try:
+            req = self._participants_request(st)
+        except Exception as e:
+            self.log(f"participants request build failed: {e}\n{traceback.format_exc()}")
+            self._finish(st)
+            return
+        if req is None:
+            self._finish(st, error="Не удалось получить InputChannel для этого чата")
+            return
+        st["pages"] = _num(st.get("pages"), 0) + 1
+
+        def _cb(response, error, _st=st):
+            self._on_page(_st, response, error)
+
+        try:
+            send_request(req, _cb, account=st["account"])
+        except Exception as e:
+            self.log(f"participants request failed: {e}")
+            self._next_phase_or_finish(st)
+
+    def _on_page(self, st, response, error):
+        if st.get("cancelled") or st.get("done"):
+            return
+        if error is not None:
+            err = _err_text(error)
+            flood = _flood_seconds(error)
+            if flood:
+                wait_ms = int((flood + 1) * 1000)
+                self.log(f"participants FLOOD_WAIT {flood}s, повторяю страницу offset={st.get('offset')}")
+                self._publish_status(
+                    st,
+                    self._progress_text(st) + f"\n⏳ Жду {flood} c (лимит Telegram), потом продолжу…",
+                    force=True,
+                )
+
+                def _retry(_st=st):
+                    if not _st.get("cancelled") and not _st.get("done") and self._parse is _st:
+                        self._fetch_page(_st)
+
+                run_on_queue(_retry, GLOBAL_QUEUE, wait_ms)
+                return
+            st["warnings"].append(err)
+            self.log(f"participants page error ({st.get('phase')}): {err}")
+            self._next_phase_or_finish(st)
+            return
+
+        count = _num(getattr(response, "count", None), 0)
+        if count and not st.get("expected"):
+            st["expected"] = count
+
+        users_by_id = {}
+        for user in _to_py_list(getattr(response, "users", None)):
+            uid = _num(getattr(user, "id", None), 0)
+            if uid:
+                users_by_id[uid] = user
+
+        page = _to_py_list(getattr(response, "participants", None))
+        for participant in page:
+            uid = _num(getattr(participant, "user_id", None), 0)
+            if not uid:
+                uid = self._peer_user_id(getattr(participant, "peer", None)) or 0
+            if uid:
+                self._add_user(st, users_by_id.get(uid), uid)
+
+        self._maybe_progress(st)
+
+        if len(page) < _PAGE_SIZE:
+            self._next_phase_or_finish(st)
+            return
+
+        st["offset"] = _num(st.get("offset"), 0) + len(page)
+        expected = _num(st.get("expected"), 0)
+        if expected and st["offset"] >= expected:
+            self._next_phase_or_finish(st)
+            return
+        self._fetch_page(st)
+
+    def _should_try_search(self, st) -> bool:
+        if st.get("search_tried"):
+            return False
+        expected = _num(st.get("expected"), 0)
+        if not expected:
+            return False
+        return len(st.get("users", {})) < int(expected * 0.95)
+
+    def _next_phase_or_finish(self, st):
+        if st.get("cancelled") or st.get("done"):
+            return
+        if st.get("phase") == "recent" and self._should_try_search(st):
+            self._start_participants(st, "search")
+        else:
+            self._finish(st)
+
+    # ------------------------------------------------------------- файл и финал
+
+    def _enrich_records(self, st):
+        try:
+            mc = get_messages_controller(st["account"])
+        except Exception:
+            mc = None
+        records = []
+        for uid, rec in (st.get("users") or {}).items():
+            rec = dict(rec)
+            rec["id"] = _num(uid, _num(rec.get("id"), 0))
+            if mc is not None and (not rec.get("username") or not rec.get("name")):
+                try:
+                    user = mc.getUser(rec["id"])
+                except Exception:
+                    user = None
+                if user is not None:
+                    if not rec.get("username"):
+                        rec["username"] = _s(getattr(user, "username", None)).lstrip("@")
+                    if not rec.get("name"):
+                        rec["name"] = _user_name(user)
+                    rec["bot"] = bool(rec.get("bot") or getattr(user, "bot", False))
+                    rec["deleted"] = bool(rec.get("deleted") or getattr(user, "deleted", False))
+                    rec["self"] = bool(rec.get("self") or getattr(user, "self", False))
+            if st.get("self_id") and rec["id"] == st["self_id"]:
+                rec["self"] = True
+            if not rec.get("name"):
+                rec["name"] = "Вы (я)" if rec.get("self") else _s(rec["id"])
+            rec["username"] = _s(rec.get("username")).lstrip("@")
+            records.append(rec)
+        return records
+
+    def _filter_records(self, st, records):
+        include_bots = self._setting_bool("include_bots", True)
+        include_deleted = self._setting_bool("include_deleted", True)
+        include_self = self._setting_bool("include_self", True)
+        only_with_username = self._setting_bool("only_with_username", False)
+        out = []
+        for rec in records:
+            if rec.get("bot") and not include_bots:
+                continue
+            if rec.get("deleted") and not include_deleted:
+                continue
+            if rec.get("self") and not include_self:
+                continue
+            if only_with_username and not rec.get("username"):
+                continue
+            out.append(rec)
+        out.sort(
+            key=lambda r: (
+                (r.get("username") or "~").lower(),
+                _s(r.get("name")).lower(),
+                _num(r.get("id"), 0),
+            )
+        )
+        return out
+
+    def _build_content(self, st, records) -> str:
+        ext, _mime = self._format()
+        title = st.get("title") or _s(st.get("dialog_id"))
+        exported_at = time.strftime("%d.%m.%Y %H:%M:%S")
+        if ext == "json":
+            payload = {
+                "chat_title": title,
+                "chat_id": st.get("chat_id"),
+                "dialog_id": st.get("dialog_id"),
+                "exported_at": exported_at,
+                "count": len(records),
+                "users": [
+                    {
+                        "name": rec.get("name", ""),
+                        "username": rec.get("username", ""),
+                        "id": rec.get("id"),
+                        "link": ("https://t.me/" + rec["username"]) if rec.get("username") else "",
+                    }
+                    for rec in records
+                ],
+            }
+            return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        if ext == "csv":
+            buffer = io.StringIO()
+            writer = csv.writer(buffer, lineterminator="\n")
+            writer.writerow(["name", "username", "user_id", "link"])
+            for rec in records:
+                writer.writerow([
+                    rec.get("name", ""),
+                    rec.get("username", ""),
+                    rec.get("id"),
+                    ("https://t.me/" + rec["username"]) if rec.get("username") else "",
+                ])
+            return buffer.getvalue()
+
+        lines = [
+            "Парсер чатов — @tgsk56",
+            f"Чат: {title}",
+            f"ID чата (dialog): {st.get('dialog_id')}",
+        ]
+        if st.get("chat_id"):
+            lines.append(f"ID чата: {st.get('chat_id')}")
+        lines.extend([
+            f"Дата парсинга: {exported_at}",
+            f"Всего участников: {len(records)}",
+            "Формат строки: ник | @юзернейм | ID",
+            "-" * 50,
+        ])
+        for rec in records:
+            username = "@" + rec["username"] if rec.get("username") else "-"
+            lines.append(f"{rec.get('name', '')} | {username} | {rec.get('id')}")
+        return "\n".join(lines) + "\n"
+
+    def _finish(self, st, error: Optional[str] = None):
+        if st.get("done"):
+            return
+        if st.get("cancelled"):
+            return
+        st["done"] = True
+        if self._parse is st:
+            self._parse = None
+
+        if error or not st.get("users"):
+            if error:
+                reason = error
+            else:
+                reason = "не удалось собрать ни одного участника"
+                if st.get("warnings"):
+                    reason += "; предупреждения: " + "; ".join(st["warnings"][:3])
+            text = (
+                "❌ Парсер чатов — не удалось завершить парсинг\n\n"
+                f"Чат: {st.get('title')}\n"
+                f"ID: {st.get('dialog_id')}\n"
+                f"Собрано до ошибки: {_pretty(len(st.get('users', {})))}\n"
+                f"Ошибка: {reason}\n\n"
+                "Файл не создан. Попробуй ещё раз из меню этого чата."
+            )
+            self._publish_status(st, text, force=True)
+            try:
+                BulletinHelper.show_error("Парсер чатов: не удалось собрать участников")
+            except Exception:
+                pass
+            return
+
+        try:
+            records_all = self._enrich_records(st)
+            records = self._filter_records(st, records_all)
+            content = self._build_content(st, records)
+
+            cache_path = os.path.join(_cache_dir(), "chat_parser", st["filename"])
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as f:
+                f.write(content)
+
+            dest_mode = self._dest_mode()
+            dest_file = self._resolve_dest_file(st["filename"])
+            saved_to_path = None
+            path_error = None
+            if dest_mode in (1, 2):
+                try:
+                    os.makedirs(os.path.dirname(dest_file) or ".", exist_ok=True)
+                    shutil.copyfile(cache_path, dest_file)
+                    saved_to_path = dest_file
+                except Exception as e:
+                    path_error = f"{e}"
+
+            sent_to_saved = False
+            if dest_mode in (0, 2) or (dest_mode == 1 and path_error):
+                try:
+                    send_document(
+                        st["self_id"],
+                        cache_path,
+                        caption=f"📥 {st['filename']}\nУчастников: {_pretty(len(records))}",
+                        account=st["account"],
+                    )
+                    sent_to_saved = True
+                except Exception as e:
+                    self.log(f"send_document to Saved failed: {e}\n{traceback.format_exc()}")
+                    if not path_error:
+                        path_error = f"не удалось отправить в Избранное: {e}"
+
+            with_username = sum(1 for r in records if r.get("username"))
+            bots = sum(1 for r in records if r.get("bot"))
+
+            lines = [
+                "✅ Всё скачалось!",
+                "",
+                "Парсер чатов завершён.",
+                f"Чат: {st.get('title')}",
+                f"ID чата: {st.get('dialog_id')}",
+                f"Участников сохранено: {_pretty(len(records))}",
+                f"С юзернеймом: {_pretty(with_username)}",
+            ]
+            if bots:
+                lines.append(f"Из них ботов: {_pretty(bots)}")
+            lines.append(f"Файл: {st.get('filename')}")
+            if saved_to_path:
+                lines.append(f"Путь: {saved_to_path}")
+            if sent_to_saved:
+                lines.append("В Избранном файл отправлен следующим сообщением 👇")
+            if path_error and dest_mode in (1, 2):
+                lines.append(f"⚠️ По указанному пути не записалось: {path_error}")
+                if sent_to_saved:
+                    lines.append("Файл вместо этого отправлен в Избранное.")
+                else:
+                    lines.append(f"Временный файл: {cache_path}")
+            if st.get("warnings"):
+                lines.append("Примечание: " + "; ".join(_s(w) for w in st["warnings"][:2]))
+
+            self._publish_status(st, "\n".join(lines), force=True)
+            try:
+                BulletinHelper.show_success(
+                    f"Парсер чатов: готово, {_pretty(len(records))} участников"
+                )
+            except Exception:
+                pass
+        except Exception as e:
+            self.log(f"finish failed: {e}\n{traceback.format_exc()}")
+            text = (
+                "❌ Парсер чатов — ошибка при сохранении файла\n\n"
+                f"Чат: {st.get('title')}\n"
+                f"Собрано участников: {_pretty(len(st.get('users', {})))}\n"
+                f"Ошибка: {e}"
+            )
+            self._publish_status(st, text, force=True)
+            try:
+                BulletinHelper.show_error("Парсер чатов: ошибка при сохранении файла")
+            except Exception:
+                pass
